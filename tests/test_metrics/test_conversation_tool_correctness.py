@@ -421,3 +421,41 @@ def test_pinned_tools_in_different_turns_hold_back_calls_together(calls):
     )
     assert score == pytest.approx(5 / 6)
     assert [c["score"] for c in metric.check_scores] == [1, 1, 0.5]
+
+
+@pytest.mark.parametrize("first", ["xy", "yx"])
+@pytest.mark.parametrize("second", ["xz", "zx"])
+@pytest.mark.parametrize("third", ["yw", "wy"])
+def test_three_pins_preserve_a_perfect_match(first, second, third):
+    # Reserving y, x, w leaves x, z, y for the unpinned tools. Getting there
+    # can require moving two reservations before the score improves.
+    pins = [_pinned(ToolCall(name="search_flights"), i) for i in (1, 3, 5)]
+    case = _conversation(
+        [_search(q) for q in first],
+        [_search(q) for q in second],
+        [_search(q) for q in third],
+        expected_tools=pins + [_search(q) for q in "xyz"],
+    )
+    metric = ConversationToolCorrectnessMetric(
+        evaluation_params=[ToolCallParams.INPUT_PARAMETERS]
+    )
+    assert metric.measure(case, _show_indicator=False) == 1
+
+
+def test_reservations_cannot_free_both_calls_on_a_pinned_turn():
+    # Both requested destinations occur only on turn 1, which must keep one.
+    case = _conversation(
+        [_search("x"), _search("y")],
+        [_search("z"), _search("w")],
+        expected_tools=[
+            _pinned(ToolCall(name="search_flights"), 1),
+            _pinned(ToolCall(name="search_flights"), 3),
+            _search("x"),
+            _search("y"),
+        ],
+    )
+    metric = ConversationToolCorrectnessMetric(
+        evaluation_params=[ToolCallParams.INPUT_PARAMETERS]
+    )
+    assert metric.measure(case, _show_indicator=False) == pytest.approx(5 / 6)
+    assert [c["score"] for c in metric.check_scores] == [1, 1, 0.5]
