@@ -1,3 +1,4 @@
+from collections import deque
 from typing import Dict, List, Optional, Tuple
 
 from deepeval.errors import MissingTestCaseParamsError
@@ -42,6 +43,65 @@ class _ToolCallScorer(ToolCorrectnessMetric):
         self.tools_called = tools_called
         self.expected_tools = expected_tools
         return self._calculate_score(), self._generate_reason()
+
+    def full_credit_pool(
+        self,
+        calls_by_turn: Dict[int, List[ToolCall]],
+        pinned: Dict[int, List[ToolCall]],
+        unpinned: List[ToolCall],
+    ) -> Optional[List[ToolCall]]:
+        """Find distinct full-credit calls for all expectations, respecting pins."""
+        calls = [
+            (index, call)
+            for index, tools in calls_by_turn.items()
+            for call in tools
+        ]
+        pins = [tool for tools in pinned.values() for tool in tools]
+        if len(pins) + len(unpinned) > len(calls):
+            return None
+
+        # Match positions, not ToolCall values: equal calls are distinct.
+        candidates = []
+        for tool in pins + unpinned:
+            positions = [
+                pos
+                for pos, (index, call) in enumerate(calls)
+                if (tool.turn is None or tool.turn == index)
+                and self._match_score(tool, call) == 1
+            ]
+            if not positions:
+                return None
+            candidates.append(positions)
+
+        # Follow occupied calls to their owners until a free call lets us
+        # reassign the whole path, including moves that are ties on their own.
+        owner: Dict[int, int] = {}
+        assigned: Dict[int, int] = {}
+        for start in range(len(candidates)):
+            pending = deque([start])
+            via: Dict[int, int] = {}
+            free = None
+            while pending and free is None:
+                current = pending.popleft()
+                for pos in candidates[current]:
+                    if pos in via:
+                        continue
+                    via[pos] = current
+                    if pos not in owner:
+                        free = pos
+                        break
+                    pending.append(owner[pos])
+            if free is None:
+                return None
+            while free is not None:
+                current = via[free]
+                owner[free] = current
+                previous = assigned.get(current)
+                assigned[current] = free
+                free = previous
+
+        reserved = {assigned[i] for i in range(len(pins))}
+        return [call for i, (_, call) in enumerate(calls) if i not in reserved]
 
 
 class ConversationToolCorrectnessMetric(BaseConversationalMetric):
@@ -264,6 +324,16 @@ class ConversationToolCorrectnessMetric(BaseConversationalMetric):
                     if moved_score > best_score:
                         held, best_score, improved = moved, moved_score, True
                         break
+
+        # A single move can plateau even when a complete assignment exists.
+        # Keep the existing partial score unless the scorer confirms full credit.
+        if pinned and best_score < 1 and not scorer.should_exact_match:
+            remaining = scorer.full_credit_pool(calls_by_turn, pinned, unpinned)
+            if (
+                remaining is not None
+                and scorer.score(remaining, unpinned)[0] == 1
+            ):
+                return remaining
         return pool(held)
 
     def _pinned_tools(
